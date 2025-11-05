@@ -7,7 +7,7 @@ ENV CUDA_HOME=/usr/local/cuda \
     TOKENIZERS_PARALLELISM=false \
     OMP_NUM_THREADS=1 \
     PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
-    TORCH_CUDA_ARCH_LIST="8.6"
+    TORCH_CUDA_ARCH_LIST="8.6"      ## used for the NVIDIA RTX A4000, modify is needed
 
 WORKDIR /app
 
