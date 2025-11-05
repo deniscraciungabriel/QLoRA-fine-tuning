@@ -1,0 +1,1 @@
+docker compose run qlora-trainer sh -c "python /app/merge.py"

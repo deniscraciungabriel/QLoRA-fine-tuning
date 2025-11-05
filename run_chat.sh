@@ -1,0 +1,1 @@
+docker compose run --rm qlora-trainer sh -c "python /app/inference.py"

@@ -1,0 +1,21 @@
+services:
+  qlora-trainer:
+    build: .
+    image: qlora-trainer:latest
+    shm_size: "16g"
+    env_file:
+      - .env.dev
+    volumes:
+      - ./app:/app
+      - ./data:/data
+      - ./outputs:/outputs
+      - ./hf_cache:/hf_cache
+    stdin_open: true  # needed for interactive mode
+    tty: true         # needed for interactive mode
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: ${NUM_GPUS:-2}
+              capabilities: [gpu]
