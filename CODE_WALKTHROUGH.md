@@ -9,12 +9,13 @@ This is the **practical** companion to [THEORY.md](THEORY.md). It walks through 
 1. [Libraries used](#libraries-used)
 2. [Infrastructure: Dockerfile, docker-compose, shell scripts](#infrastructure)
 3. [dataset_conversion.py — CSV to JSONL](#dataset_conversionpy)
-4. [train.py — the training script](#trainpy)
-5. [ds_config.json — DeepSpeed configuration](#ds_configjson)
-6. [merge.py — merging LoRA into the base model](#mergepy)
-7. [inference.py — chatting with the model](#inferencepy)
-8. [run_gguf_conversion.sh — GGUF conversion](#run_gguf_conversionsh)
-9. [create_ollama.sh and Modelfile — Ollama deployment](#create_ollamash-and-modelfile)
+4. [generate_qa.py — plain text to Q&A training data](#generate_qapy)
+5. [train.py — the training script](#trainpy)
+6. [ds_config.json — DeepSpeed configuration](#ds_configjson)
+7. [merge.py — merging LoRA into the base model](#mergepy)
+8. [inference.py — chatting with the model](#inferencepy)
+9. [run_gguf_conversion.sh — GGUF conversion](#run_gguf_conversionsh)
+10. [create_ollama.sh and Modelfile — Ollama deployment](#create_ollamash-and-modelfile)
 
 ---
 
@@ -213,6 +214,253 @@ Formats the user input by combining the post title and body with `<tx>` and `<sx
 ```
 
 Writes one JSON object per line. This is the standard chat format that `SFTTrainer` expects: a list of messages with `role` and `content` fields. `ensure_ascii=False` preserves Unicode characters (accented player names, etc.) instead of escaping them.
+
+---
+
+## generate_qa.py
+
+This script bridges the gap between "I have a plain text file" and "I need chat-formatted training data." It takes a text file (a book, a document, etc.), splits it into chunks, sends each chunk to a local LLM running in Ollama, and asks it to generate question-answer pairs. The output is a JSONL file ready for fine-tuning.
+
+**Entry point:** `run_generate_qa.sh`
+
+### Why this exists
+
+Fine-tuning on raw text teaches the model to *continue* text in that style, but it doesn't teach the model to *answer questions* about the content in a chat. For the model to use knowledge from a book during conversations, the training data needs to be in chat format (system/user/assistant). Manually writing thousands of Q&A pairs from a book isn't practical, so this script automates it using a local LLM.
+
+### Imports
+
+```python
+import argparse, json, re, sys, time, urllib.request, urllib.error
+```
+
+No external dependencies — only Python standard library. The script communicates with Ollama over HTTP, so it doesn't need the `ollama` Python package. This means it works inside the Docker container without adding anything to `requirements.txt`.
+
+### Defaults
+
+```python
+DEFAULT_MODEL = "qwen3:32b"
+DEFAULT_HOST = "http://host.docker.internal:11434"
+DEFAULT_PAIRS = 5
+DEFAULT_CHUNK_SIZE = 1500  # characters (~375 tokens)
+DEFAULT_SYSTEM_PROMPT = "You are a helpful assistant."
+```
+
+- `DEFAULT_MODEL` — which Ollama model generates the Q&A pairs. A larger model produces higher-quality pairs. `qwen3:32b` is a good balance of quality and speed
+- `DEFAULT_HOST` — `host.docker.internal` is a special Docker DNS name that resolves to the host machine. Since Ollama runs on the host (not in the container), the script needs this to reach the Ollama API at port 11434
+- `DEFAULT_PAIRS` — how many Q&A pairs to generate per text chunk. 5 is a reasonable default; more pairs per chunk means more training data but also more chance of repetitive or low-quality questions
+- `DEFAULT_CHUNK_SIZE` — 1500 characters is roughly 375 tokens. This keeps each chunk small enough that the LLM can process it reliably while retaining enough context for meaningful questions
+- `DEFAULT_SYSTEM_PROMPT` — the system prompt that gets embedded in every training example. This should match whatever you want the fine-tuned model's personality to be during inference
+
+### Argument parsing
+
+```python
+def parse_args():
+    p = argparse.ArgumentParser(description="Generate Q&A pairs from text using a local Ollama model.")
+    p.add_argument("input", help="Path to the input text file")
+    p.add_argument("output", help="Path to the output JSONL file")
+    p.add_argument("--model", default=DEFAULT_MODEL, ...)
+    p.add_argument("--host", default=DEFAULT_HOST, ...)
+    p.add_argument("--pairs", type=int, default=DEFAULT_PAIRS, ...)
+    p.add_argument("--chunk-size", type=int, default=DEFAULT_CHUNK_SIZE, ...)
+    p.add_argument("--system-prompt", default=DEFAULT_SYSTEM_PROMPT, ...)
+    return p.parse_args()
+```
+
+Uses `argparse` — Python's built-in command-line argument parser. Two positional arguments (input file, output file) and five optional flags. Everything has a default so the simplest usage is just `python generate_qa.py input.txt output.jsonl`.
+
+### Chunking the text
+
+```python
+def chunk_text(text, chunk_size, overlap=200):
+    chunks = []
+    start = 0
+    while start < len(text):
+        end = start + chunk_size
+
+        if end < len(text):
+            break_point = text.rfind("\n\n", start + chunk_size // 2, end + overlap)
+            if break_point != -1:
+                end = break_point
+            else:
+                break_point = text.rfind("\n", start + chunk_size // 2, end + overlap)
+                if break_point != -1:
+                    end = break_point
+
+        chunk = text[start:end].strip()
+        if chunk:
+            chunks.append(chunk)
+        start = end
+    return chunks
+```
+
+Splits the full text into pieces of roughly `chunk_size` characters. Instead of cutting blindly at character boundaries (which would split mid-sentence), it looks for natural break points:
+
+1. First tries to break at a **double newline** (paragraph boundary) — the strongest natural break
+2. Falls back to a **single newline** (line break)
+3. If neither is found near the target length, cuts at the raw character position
+
+The search window is `start + chunk_size // 2` to `end + overlap` — this means it looks for breaks in the second half of the chunk, allowing some flexibility (the `overlap` of 200 characters). This prevents chunks from being too short when a break is found early.
+
+### Calling Ollama
+
+```python
+def call_ollama(host, model, prompt, retries=3):
+    url = f"{host}/api/generate"
+    payload = json.dumps({
+        "model": model,
+        "prompt": prompt,
+        "stream": False,
+        "options": {
+            "temperature": 0.7,
+            "num_predict": 2048,
+        }
+    }).encode("utf-8")
+```
+
+Calls Ollama's `/api/generate` endpoint — the non-streaming text generation API.
+
+- `stream: False` — return the full response at once instead of token-by-token. Simpler to parse
+- `temperature: 0.7` — moderate randomness for diverse but coherent questions
+- `num_predict: 2048` — allow up to 2048 tokens in the response. 5 Q&A pairs in JSON typically need 500-1000 tokens, so this gives plenty of room
+
+```python
+    for attempt in range(retries):
+        try:
+            req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=300) as resp:
+                result = json.loads(resp.read().decode("utf-8"))
+                return result.get("response", "")
+        except (urllib.error.URLError, TimeoutError) as e:
+            if attempt < retries - 1:
+                wait = 2 ** attempt
+                print(f"  Retry {attempt + 1}/{retries} after error: {e}. Waiting {wait}s...", flush=True)
+                time.sleep(wait)
+            else:
+                raise
+```
+
+Retries up to 3 times with exponential backoff (1s, 2s, 4s). LLM inference can time out or fail transiently — a 300-second timeout handles large chunks that take a while to process. Uses `urllib.request` (standard library) instead of `requests` to avoid adding a dependency.
+
+### The generation prompt
+
+```python
+def build_prompt(chunk, num_pairs):
+    return f"""Read the following text carefully, then generate exactly {num_pairs} question-answer pairs based on it.
+
+Rules:
+- Each question should be something a person might naturally ask about the content.
+- Each answer should be detailed and self-contained (a reader shouldn't need the original text to understand it).
+- Vary question types: factual, interpretive, explanatory.
+- Do NOT reference "the text" or "the passage" in your answers. Answer as if you have the knowledge directly.
+- Output ONLY valid JSON: a list of objects with "question" and "answer" keys. No other text, no markdown fences.
+
+Text:
+\"\"\"
+{chunk}
+\"\"\"
+
+Output format (exactly this, no extra text):
+[
+  {{"question": "...", "answer": "..."}},
+  {{"question": "...", "answer": "..."}}
+]"""
+```
+
+The prompt is carefully structured to get usable output:
+
+- **"self-contained"** — prevents answers like "as mentioned in the text," which would be meaningless without context during inference
+- **"Do NOT reference the text"** — trains the model to answer as if it has the knowledge directly, not as a reading comprehension exercise
+- **"Vary question types"** — produces factual ("what happened?"), interpretive ("why did X?"), and explanatory ("how does X work?") questions for richer training signal
+- **"Output ONLY valid JSON"** — the output needs to be machine-parseable. The explicit format example guides the LLM
+- `{{"question"}}` — double braces are Python f-string escapes, producing literal `{` in the output
+
+### Parsing the LLM response
+
+```python
+def extract_json_array(text):
+    text = text.strip()
+
+    # Remove markdown code fences if present
+    text = re.sub(r"^```(?:json)?\s*", "", text)
+    text = re.sub(r"\s*```$", "", text)
+    text = text.strip()
+
+    # Remove <think>...</think> blocks (some models include reasoning)
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
+    text = text.strip()
+```
+
+LLMs are unreliable at following output format instructions exactly. This function handles the common deviations:
+
+- **Markdown fences** — many models wrap JSON in ` ```json ... ``` ` even when told not to
+- **`<think>` blocks** — reasoning models (like DeepSeek-R1, Qwen3 with thinking) emit their chain-of-thought in `<think>` tags before the actual answer. `re.DOTALL` makes `.` match newlines so the entire block is removed
+
+```python
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, list):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+
+    match = re.search(r"\[.*\]", text, re.DOTALL)
+    if match:
+        try:
+            parsed = json.loads(match.group())
+            if isinstance(parsed, list):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+
+    return None
+```
+
+Two-stage parsing:
+1. Try to parse the entire cleaned text as JSON directly
+2. If that fails, search for anything that looks like a JSON array (`[...]`) anywhere in the text and try to parse just that
+
+Returns `None` if neither works — the main loop logs it as a failed chunk and moves on.
+
+### Main processing loop
+
+```python
+    with open(args.output, "w", encoding="utf-8") as f_out:
+        for i, chunk in enumerate(chunks):
+            prompt = build_prompt(chunk, args.pairs)
+            response = call_ollama(args.host, args.model, prompt)
+            pairs = extract_json_array(response)
+```
+
+For each chunk: build the prompt, call Ollama, parse the JSON response.
+
+```python
+            for pair in pairs:
+                q = pair.get("question", "").strip()
+                a = pair.get("answer", "").strip()
+                if not q or not a:
+                    continue
+
+                entry = {
+                    "messages": [
+                        {"role": "system", "content": args.system_prompt},
+                        {"role": "user", "content": q},
+                        {"role": "assistant", "content": a},
+                    ]
+                }
+                f_out.write(json.dumps(entry, ensure_ascii=False) + "\n")
+```
+
+Each Q&A pair is written as a JSONL line in the exact format that `train.py` expects — a `messages` array with system, user, and assistant roles. The system prompt from `--system-prompt` is embedded in every example so the model learns to associate that persona with the knowledge.
+
+Empty questions or answers are silently skipped. `ensure_ascii=False` preserves non-ASCII characters.
+
+### run_generate_qa.sh
+
+```bash
+docker compose run --rm qlora-trainer python /app/generate_qa.py "$@"
+```
+
+`"$@"` passes all command-line arguments through to the Python script. `--rm` removes the container after it exits. The script runs inside Docker so it has access to the `/data` volume mount, but reaches Ollama on the host via `host.docker.internal`.
 
 ---
 

@@ -15,6 +15,7 @@ The project is fully containerized with Docker and covers every stage: data prep
 │   ├── merge.py                 # Merge LoRA adapters into the base model
 │   ├── inference.py             # Interactive chat with the merged model
 │   ├── dataset_conversion.py   # Convert CSV → JSONL chat format
+│   ├── generate_qa.py          # Generate Q&A pairs from plain text via local LLM
 │   ├── ds_config.json           # DeepSpeed ZeRO-2 configuration
 │   └── soccer_reddit.csv        # Example dataset (r/soccer posts + comments)
 ├── data/                        # Processed training data (JSONL or plain text)
@@ -26,6 +27,7 @@ The project is fully containerized with Docker and covers every stage: data prep
 ├── docker-compose.yaml
 ├── requirements.txt
 ├── .env.example                 # Environment variable template
+├── run_generate_qa.sh           # Generate Q&A training data from plain text
 ├── run_training.sh              # Run distributed training
 ├── run_merge.sh                 # Merge LoRA adapters into base model
 ├── run_chat.sh                  # Chat with the merged HuggingFace model
@@ -103,20 +105,51 @@ Edit `.env.dev` and fill in your values:
 | `NUM_EPOCHS` | Training epochs | `3` |
 | `NUM_GPUS` | Number of GPUs for `torchrun` | `2` |
 
-**Dataset format:** set `DATASET_PATH` to a `.jsonl` file for chat data or a `.txt` file for raw text. The trainer detects the format automatically.
+**Dataset format:** set `DATASET_PATH` to a `.jsonl` file containing chat-formatted training data.
 
-### 3. Data preparation (CSV datasets only)
+### 3. Data preparation
 
-If your data is a CSV with `title`, `submission_text`, and `comment` columns (like the included `soccer_reddit.csv`), convert it to JSONL first:
+The training script expects JSONL with chat messages (system/user/assistant). You have three ways to produce this depending on your source data:
+
+**From a CSV** (e.g., the included `soccer_reddit.csv` with `title`, `submission_text`, `comment` columns):
 
 ```sh
 docker compose run --rm qlora-trainer sh -c \
   "python /app/dataset_conversion.py /app/soccer_reddit.csv /data/soccer_reddit.jsonl"
 ```
 
-Then set `DATASET_PATH=/data/soccer_reddit.jsonl` in `.env.dev`.
+**From plain text** (a book, document, etc.) — generates Q&A pairs using a local Ollama model:
 
-For a plain-text dataset (e.g., `data/bible_raw.txt`), skip this step and point `DATASET_PATH` directly at the `.txt` file.
+```sh
+./run_generate_qa.sh /data/bible_raw.txt /data/bible_qa.jsonl
+```
+
+This splits the text into chunks, sends each to a local LLM (default: `qwen3:32b` via Ollama), and asks it to generate question-answer pairs. Options:
+
+```sh
+./run_generate_qa.sh /data/book.txt /data/book_qa.jsonl \
+  --model gemma4:26b \
+  --pairs 7 \
+  --chunk-size 2000 \
+  --system-prompt "You are an expert on this book."
+```
+
+| Flag | Description | Default |
+|------|-------------|---------|
+| `--model` | Ollama model to use for generation | `qwen3:32b` |
+| `--pairs` | Number of Q&A pairs per chunk | `5` |
+| `--chunk-size` | Chunk size in characters | `1500` |
+| `--system-prompt` | System prompt to include in training data | `You are a helpful assistant.` |
+
+Requires Ollama running on the host with a model pulled.
+
+**Manual JSONL** — write your own, one JSON object per line:
+
+```json
+{"messages": [{"role": "system", "content": "..."}, {"role": "user", "content": "..."}, {"role": "assistant", "content": "..."}]}
+```
+
+After generating, set `DATASET_PATH` in `.env.dev` to point at the JSONL file (e.g., `/data/bible_qa.jsonl`).
 
 ### 4. Back up previous outputs (if retraining)
 

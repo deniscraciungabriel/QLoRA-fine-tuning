@@ -1,8 +1,8 @@
-import torch
+import os, torch
 from transformers import AutoTokenizer, AutoModelForCausalLM, pipeline
-import sys
 
-MODEL_PATH = "/outputs/merged"
+MODEL_PATH = os.getenv("MODEL_PATH", "/outputs/merged")
+SYSTEM_PROMPT = os.getenv("SYSTEM_PROMPT", "You are a helpful assistant.")
 
 print("Loading model and tokenizer...", flush=True)
 tokenizer = AutoTokenizer.from_pretrained(MODEL_PATH)
@@ -17,16 +17,16 @@ pipe = pipeline(
     model=model,
     tokenizer=tokenizer
 )
-print("\nModel loaded. Starting chat.", flush=True)
-print("Type 'exit' or 'quit' to end the conversation.", flush=True)
+print(f"\nModel loaded. System prompt: \"{SYSTEM_PROMPT}\"", flush=True)
+print("Type 'exit' or 'quit' to end the conversation.\n", flush=True)
 
 messages = [
-    {"role": "system", "content": "You are a helpful Reddit commenter for r/soccer discussions."}
+    {"role": "system", "content": SYSTEM_PROMPT}
 ]
 
 while True:
     try:
-        user_input = input("\nYou: ")
+        user_input = input("You: ")
         if user_input.lower() in ["exit", "quit"]:
             print("Exiting chat.")
             break
@@ -46,7 +46,7 @@ while True:
 
         full_response = outputs[0]["generated_text"]
         assistant_response = full_response[len(prompt):].strip()
-        
+
         print(f"Bot: {assistant_response}")
 
         messages.append({"role": "assistant", "content": assistant_response})
