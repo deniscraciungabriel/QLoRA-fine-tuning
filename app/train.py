@@ -1,8 +1,8 @@
 import os, torch
 from datasets import load_dataset
-from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig, TrainingArguments
-from peft import LoraConfig, prepare_model_for_kbit_training, get_peft_model, PeftModel
-from trl import SFTTrainer
+from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+from peft import LoraConfig, prepare_model_for_kbit_training, get_peft_model
+from trl import SFTTrainer, SFTConfig
 
 MODEL_NAME   = os.getenv("MODEL_NAME", "meta-llama/Llama-3.1-8B-Instruct")
 DATASET_PATH = os.getenv("DATASET_PATH", "/data/train.jsonl")
@@ -13,10 +13,13 @@ GRAD_ACC     = int(os.getenv("GRAD_ACC", "4"))
 LR           = float(os.getenv("LEARNING_RATE", "2e-4"))
 NUM_EPOCHS   = int(os.getenv("NUM_EPOCHS", "3"))
 
+# Detect format from file extension: .txt → raw text (packing), anything else → JSON chat
+IS_TEXT = DATASET_PATH.endswith(".txt")
+
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
 local_rank = int(os.environ.get("LOCAL_RANK", 0))
-torch.cuda.set_device(local_rank) 
+torch.cuda.set_device(local_rank)
 
 bnb_config = BitsAndBytesConfig(
     load_in_4bit=True,
@@ -33,7 +36,7 @@ model = AutoModelForCausalLM.from_pretrained(
     device_map={"": local_rank},
 )
 model = prepare_model_for_kbit_training(model)
-model.config.use_cache = False  # Disable cache for gradient checkpointing
+model.config.use_cache = False
 
 tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME, use_fast=True)
 tokenizer.pad_token = tokenizer.eos_token
@@ -50,19 +53,19 @@ lora_config = LoraConfig(
 
 model = get_peft_model(model, lora_config)
 
-def formatting_prompts_func(batch):
-    # batch has {"messages": [...]}
-    return tokenizer.apply_chat_template(
-        batch["messages"],
-        tokenize=False,
-        add_generation_prompt=False
-    )
+print(f"Loading dataset from {DATASET_PATH} (mode: {'text' if IS_TEXT else 'json'})", flush=True)
 
-print(f"Loading dataset from {DATASET_PATH}", flush=True)
-dataset = load_dataset("json", data_files=DATASET_PATH, split="train")
+if IS_TEXT:
+    dataset = load_dataset("text", data_files=DATASET_PATH, split="train")
+else:
+    dataset = load_dataset("json", data_files=DATASET_PATH, split="train")
 
-
-from trl import SFTTrainer, SFTConfig
+    def formatting_prompts_func(batch):
+        return tokenizer.apply_chat_template(
+            batch["messages"],
+            tokenize=False,
+            add_generation_prompt=False,
+        )
 
 training_args = SFTConfig(
     output_dir=OUTPUT_DIR,
@@ -79,19 +82,20 @@ training_args = SFTConfig(
     gradient_checkpointing=True,
     optim="paged_adamw_8bit",
     report_to="none",
-    max_length=MAX_SEQ_LEN,
-    deepspeed="ds_config.json"
+    max_seq_length=MAX_SEQ_LEN,
+    packing=IS_TEXT,
+    dataset_text_field="text" if IS_TEXT else None,
+    deepspeed="ds_config.json",
 )
 
 trainer = SFTTrainer(
     model=model,
     processing_class=tokenizer,
     train_dataset=dataset,
-    formatting_func=formatting_prompts_func,
+    formatting_func=None if IS_TEXT else formatting_prompts_func,
     args=training_args,
 )
 
 print("Starting training ...", flush=True)
-
 trainer.train()
 trainer.save_model(OUTPUT_DIR)
