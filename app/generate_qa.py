@@ -156,7 +156,7 @@ def main():
 
     # Read input file
     print(f"Reading {args.input}...", flush=True)
-    with open(args.input, "r", encoding="utf-8") as f:
+    with open(args.input, "r", encoding="utf-8-sig") as f:
         text = f.read()
 
     # Chunk the text
@@ -185,6 +185,11 @@ def main():
                 response = call_ollama(args.host, args.model, prompt)
             except Exception as e:
                 print(f"FAILED (API error: {e})")
+                failed_chunks += 1
+                continue
+
+            if not response.strip():
+                print(f"SKIPPED (empty response — chunk may not have meaningful content)")
                 failed_chunks += 1
                 continue
 
