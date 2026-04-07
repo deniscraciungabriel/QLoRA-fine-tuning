@@ -34,6 +34,7 @@ model = AutoModelForCausalLM.from_pretrained(
     quantization_config=bnb_config,
     dtype=torch.bfloat16,
     device_map={"": local_rank},
+    attn_implementation="flash_attention_2",
 )
 model = prepare_model_for_kbit_training(model)
 model.config.use_cache = False
@@ -82,7 +83,7 @@ training_args = SFTConfig(
     gradient_checkpointing=True,
     optim="paged_adamw_8bit",
     report_to="none",
-    max_seq_length=MAX_SEQ_LEN,
+    max_length=MAX_SEQ_LEN,
     packing=IS_TEXT,
     dataset_text_field="text" if IS_TEXT else None,
     deepspeed="ds_config.json",

@@ -2,11 +2,10 @@ import torch
 from transformers import AutoTokenizer, AutoModelForCausalLM, pipeline
 import sys
 
-TOKENIZER_PATH = "/outputs"
-MODEL_PATH = "/outputs/merged" 
+MODEL_PATH = "/outputs/merged"
 
 print("Loading model and tokenizer...", flush=True)
-tokenizer = AutoTokenizer.from_pretrained(TOKENIZER_PATH)
+tokenizer = AutoTokenizer.from_pretrained(MODEL_PATH)
 model = AutoModelForCausalLM.from_pretrained(
     MODEL_PATH,
     dtype=torch.bfloat16,

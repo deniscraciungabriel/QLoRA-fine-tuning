@@ -1,6 +1,6 @@
 #!/bin/bash
 
-MODEL_NAME=${1:-soccer-qwen}
+MODEL_NAME=${1:-fine-tuned-model}
 MODELFILE=${2:-Modelfile}
 
 if [ ! -f "$MODELFILE" ]; then

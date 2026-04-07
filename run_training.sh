@@ -1,1 +1,1 @@
-docker compose run qlora-trainer sh -c "torchrun --nproc_per_node=2 /app/train.py"
+docker compose run qlora-trainer sh -c "torchrun --nproc_per_node=\$NUM_GPUS /app/train.py"

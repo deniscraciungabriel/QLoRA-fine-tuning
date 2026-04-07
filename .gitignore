@@ -179,4 +179,5 @@ ui/.vscode/**
 data/
 hf_cache/
 outputs/
+outputs_soccer/
 .env.dev
